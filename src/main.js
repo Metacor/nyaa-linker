@@ -1,4 +1,4 @@
-let hotkeyListener, cardType, mbElmLis, mbHandled, mbLastHref;
+let hotkeyListener, cardType, mbElmLis, mbHandled, mbLastHref, kitsuRun, kitsuObs;
 /mangabaka\.(dev|org)/.test(location.href) && ((mbHandled = new Set()), (mbLastHref = location.href));
 chrome.runtime.onMessage.addListener((request) => request.type === 'tabUpdated' && init());
 
@@ -210,31 +210,56 @@ async function searchNyaa(settings) {
             createSearch(getQuery(titleJap, titleEng, queryType));
             break;
 
-        case domain.includes(`kitsu.app/${media}/`):
-            await awaitLoadOf('.media--information', 'text', 'Status');
-            let titleUsa;
-            document.querySelector('a.more-link')?.click();
-            for (const data of document.querySelectorAll('.media--information > ul > li')) {
-                const usaCheck = data.textContent.includes('English (American)');
-                const setTitle = data.getElementsByTagName('span')[0];
-                data.textContent.includes('Japanese (Romaji)') && (titleJap = setTitle.textContent);
-                data.textContent.includes('English') && !usaCheck && (titleEng = setTitle.textContent);
-                usaCheck && (titleUsa = setTitle.textContent);
-                if (data.textContent.includes('Rating')) {
-                    isSpicy = data.querySelector('span')?.textContent.replace(/\s+/g, ' ').trim() === 'R18 - Hentai';
-                }
-            }
-            document.querySelector('a.more-link')?.click();
+        case domain.includes(`kitsu.app/${media}/`): {
+            // Titles come from Kitsu's API, so nothing on the page is ever clicked.
+            const getSlug = () => window.location.pathname.split('/')[2];
+            const slug = getSlug();
+            const runKey = `/${media}/${slug}|${JSON.stringify(settings)}`;
+            const stillHere = () => getSlug() === slug;
+            if (!slug || runKey === kitsuRun) return;
+            kitsuRun = runKey;
+            kitsuObs?.disconnect();
 
-            !titleEng && titleUsa && (titleEng = titleUsa);
-            !titleJap && titleEng && (titleJap = titleEng);
+            const kitsuMedia = await fetchKitsuMedia(media, slug);
+            if (kitsuMedia) {
+                const { titles, canonicalTitle, ageRating } = kitsuMedia;
+                titleEng = titles?.en || titles?.en_us || undefined;
+                titleJap = titles?.en_jp || titleEng || canonicalTitle;
+                isSpicy = ageRating === 'R18';
+            } else {
+                // Request failed, or the title is 18+ (Kitsu's API hides those), so read what the page shows.
+                await awaitLoadOf('.media--information', 'text', 'Status');
+                if (!stillHere() || runKey !== kitsuRun) return;
+                let titleUsa;
+                for (const data of document.querySelectorAll('.media--information > ul > li')) {
+                    const text = data.textContent;
+                    const value = data.querySelector('span')?.textContent.replace(/\s+/g, ' ').trim() || undefined;
+                    if (/Japanese \(R[oō]maji\)/.test(text)) titleJap = value;
+                    else if (text.includes('English (American)')) titleUsa = value;
+                    else if (text.includes('English')) titleEng = value;
+                }
+                titleEng ||= titleUsa;
+                titleJap ||= titleEng || document.querySelector('.media--title h3')?.textContent.trim();
+                isSpicy = kitsuMedia === null;
+            }
+
+            await awaitLoadOf('.library-state', 'container');
+            if (!stillHere() || runKey !== kitsuRun) return;
 
             createBtn(document.querySelector('.library-state'));
             btn.classList.add('button', 'button--secondary');
             btn.style.background = '#f5725f';
             btn.style.marginTop = '10px';
             createSearch(getQuery(titleJap, titleEng, queryType));
+
+            // Kitsu redraws this box (e.g. once your library entry loads); put the button back if it goes.
+            kitsuObs = new MutationObserver(() => {
+                if (!stillHere()) return;
+                !btn.isConnected && document.querySelector('.library-state')?.appendChild(btn);
+            });
+            kitsuObs.observe(document.body, { childList: true, subtree: true });
             break;
+        }
 
         case domain.includes('livechart.me'):
             if (domain.includes(`livechart.me/${media}/`)) {
@@ -388,6 +413,22 @@ function getBaseTitle(baseTitle) {
     }
 
     return baseTitle;
+}
+
+// Resolves to the title's attributes, null if Kitsu doesn't list it (18+), or undefined if the request failed.
+async function fetchKitsuMedia(media, slug) {
+    try {
+        const filter = /^\d+$/.test(slug) ? 'id' : 'slug';
+        const res = await fetch(
+            `${window.location.origin}/api/edge/${media}?filter[${filter}]=${slug}&fields[${media}]=titles,canonicalTitle,ageRating`,
+            { headers: { Accept: 'application/vnd.api+json' } }
+        );
+        if (!res.ok) return undefined;
+        const { data } = await res.json();
+        return data?.[0]?.attributes ?? null;
+    } catch {
+        return undefined;
+    }
 }
 
 const awaitLoadOf = (selector, loadType, input) =>
